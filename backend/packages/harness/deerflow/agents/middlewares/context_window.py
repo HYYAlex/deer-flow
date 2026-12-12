@@ -128,7 +128,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     durable context) and the trailing request (from the latest genuine user
     message to the end) always stay. Older tool outputs are digested first, then
     the oldest remaining units are dropped. Returns None when the request cannot
-    be reduced (the kept part alone already fills the budget, or nothing is
+    be reduced (the protected messages exceed the budget, or nothing is
     droppable), so callers surface or retry instead of sending a request they
     know will fail.
     """
@@ -151,7 +151,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     history = list(messages[head_end:tail_start])
     pinned = _pinned_context_ids(history, protected)
     protected_tokens = count_tokens_approximately(head) + count_tokens_approximately(protected) + count_tokens_approximately([message for message in history if id(message) in pinned])
-    if protected_tokens >= target_tokens:
+    if protected_tokens > target_tokens:
         return None
 
     if digest_tool_outputs:

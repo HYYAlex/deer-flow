@@ -236,3 +236,23 @@ def test_superseded_durable_blocks_can_be_dropped_with_old_turns() -> None:
     assert old_refresh not in delivered
     assert new_refresh in delivered
     assert delivered[-1].content == "latest question"
+
+
+def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
+    system = SystemMessage(content="answer briefly")
+    current = HumanMessage(content="current request " * 256)
+    messages = [HumanMessage(content="previous question " * 120), AIMessage(content="previous answer " * 120), current]
+    original = [m.model_dump() for m in messages]
+    budget = count_tokens_approximately([system]) + count_tokens_approximately([current])
+    middleware = ContextBudgetMiddleware(budget + 128, output_reserve_tokens=128)
+    request = SimpleNamespace(messages=messages, system_message=system, model=None)
+    seen = []
+
+    def handler(outbound):
+        seen.append(outbound)
+        return AIMessage(content="ok")
+
+    middleware.wrap_model_call(request, handler)
+    assert seen[0].messages == [current]
+    assert seen[0].system_message == system
+    assert [m.model_dump() for m in request.messages] == original
