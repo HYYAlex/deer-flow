@@ -13,11 +13,16 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from deerflow_extension_api import read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
 from deerflow.agents.middlewares.durable_context_middleware import durable_context_messages_to_rescue, is_durable_context_data
+from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
+from deerflow.utils.messages import UNTRUSTED_INPUT_KEY
+
+CONTEXT_TRIM_POLICY = "preserve_injected_context_v1"
 
 # Tool results younger than this stay readable; older ones are digested before
 # whole turns are dropped, because a synopsis keeps more signal than removing
@@ -105,28 +110,50 @@ def _digest_oldest_tool_outputs(messages: list[Any], *, protected_start: int, ta
     return patched if changed else None
 
 
-def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
-    """Return ids of the injected context messages inside *history* that must stay.
+def _is_caller_input(message: object) -> bool:
+    # The Gateway marks hidden caller input (including Save Agent) separately
+    # from the middleware messages that share its presentation flag.
+    return is_genuine_user_message(message) or (isinstance(message, HumanMessage) and message.additional_kwargs.get(UNTRUSTED_INPUT_KEY) is True)
 
-    The middleware chain places hidden context in the request as HumanMessages:
-    the user's memory, language preference, client and project context, and the
-    durable-context blocks (summary, delegation ledger, active skills, artifact
-    handles). They sit at the front of the request or between turns for prefix
-    caching, not because they are old, so dropping "the oldest unit" must not
-    remove them. Durable blocks follow the compaction rule: only the
-    reconstructable tail (last refresh and the updates after it) is kept;
-    superseded blocks may go with the history.
-    """
-    rescued = {id(message) for message in durable_context_messages_to_rescue(history, later=protected)}
-    return rescued | {id(message) for message in history if isinstance(message, HumanMessage) and not is_genuine_user_message(message) and not is_durable_context_data(message)}
+
+def _active_turn_start(messages: list[Any]) -> int:
+    start = next((i for i in reversed(range(len(messages))) if _is_caller_input(messages[i])), None)
+    if start is None:
+        return next((i for i in reversed(range(len(messages))) if isinstance(messages[i], HumanMessage)), 0)
+
+    # The UI sends quotes and sidecar context before the question. The server
+    # can insert a date or memory reminder between them.
+    for index in reversed(range(start)):
+        message = messages[index]
+        if isinstance(message, (AIMessage, ToolMessage)):
+            break
+        if not isinstance(message, HumanMessage):
+            continue
+        kwargs = message.additional_kwargs
+        if kwargs.get("hide_from_ui") and (kwargs.get("conversation_quote_context") is True or kwargs.get("sidecar_context") is True):
+            start = index
+        elif _is_caller_input(message):
+            break
+    return start
+
+
+def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
+    """Keep injected context and the same reconstructable durable tail as compaction."""
+    pinned = {id(message) for message in durable_context_messages_to_rescue(history, later=protected)}
+    for message in history:
+        if not isinstance(message, HumanMessage) or _is_caller_input(message) or is_durable_context_data(message):
+            continue
+        if read_provenance(message) is not None or is_dynamic_context_reminder(message) or message.name == "summary" or message.additional_kwargs.get("deerflow_tool_receipt_context") is True:
+            pinned.add(id(message))
+    return pinned
 
 
 def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_tool_outputs: bool = True) -> list[Any] | None:
     """Shrink the request view toward ``target_tokens`` and return the new list.
 
     The leading system messages, the injected context blocks (memory, language,
-    durable context) and the trailing request (from the latest genuine user
-    message to the end) always stay. Older tool outputs are digested first, then
+    durable context) and the current request with any attached quotes or
+    sidecar context always stay. Older tool outputs are digested first, then
     the oldest remaining units are dropped. Returns None when the request cannot
     be reduced (the protected messages exceed the budget, or nothing is
     droppable), so callers surface or retry instead of sending a request they
@@ -137,13 +164,7 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     head_end = 0
     while head_end < len(messages) and isinstance(messages[head_end], SystemMessage):
         head_end += 1
-    # The active turn starts at the latest message the user wrote. Hidden
-    # HumanMessages (a durable-context update appended after a tool batch, the
-    # memory block) are not a turn boundary; fall back to any HumanMessage only
-    # when the request carries no genuine user message at all.
-    tail_start = next((index for index in range(len(messages) - 1, -1, -1) if is_genuine_user_message(messages[index])), None)
-    if tail_start is None:
-        tail_start = next((index for index in range(len(messages) - 1, -1, -1) if isinstance(messages[index], HumanMessage)), 0)
+    tail_start = _active_turn_start(messages)
     if tail_start <= head_end:
         return None
     head = list(messages[:head_end])

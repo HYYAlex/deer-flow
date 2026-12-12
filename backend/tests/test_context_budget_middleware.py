@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
@@ -177,7 +179,7 @@ def test_hidden_context_blocks_are_kept_while_old_turns_are_dropped() -> None:
     # drop the oldest conversation turn before any of them.
     middleware = ContextBudgetMiddleware(1_400, output_reserve_tokens=200)
     memory = _hidden("<memory>Alice is a battery engineer.</memory>", dynamic_context_reminder=True)
-    language = _hidden("<response_language_preference>zh-CN</response_language_preference>")
+    language = _hidden("<response_language_preference>zh-CN</response_language_preference>", **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dynamic_context_language"))
     durable = _hidden("<durable_context_data>\n## Active skills\n- battery-report</durable_context_data>", durable_context_data=True)
     messages = [language, memory, durable]
     for index in range(4):
@@ -256,3 +258,41 @@ def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
     assert seen[0].messages == [current]
     assert seen[0].system_message == system
     assert [m.model_dump() for m in request.messages] == original
+
+
+@pytest.mark.parametrize("marker", ["conversation_quote_context", "sidecar_context"])
+def test_hidden_input_context_stays_with_the_turn_that_sent_it(marker: str) -> None:
+    from app.gateway.services import normalize_input
+
+    def with_context(text: str, question: str) -> list:
+        return normalize_input(
+            {
+                "messages": [
+                    {"role": "user", "content": text, "additional_kwargs": {"hide_from_ui": True, marker: True}},
+                    {"role": "user", "content": question},
+                ]
+            }
+        )["messages"]
+
+    previous = with_context("previous " * 600, "summarize this")
+    current = with_context("current " * 50, "compare these")
+    # Dynamic context can be inserted between a quote and the visible question.
+    memory = _hidden("memory", dynamic_context_reminder=True)
+    current.insert(1, memory)
+    messages = [*previous, AIMessage(content="old answer"), *current]
+    budget = count_tokens_approximately(current)
+    seen, _ = _run(ContextBudgetMiddleware(budget + 128, output_reserve_tokens=128), messages)
+
+    assert seen == [current]
+
+
+def test_hidden_save_command_starts_a_new_turn() -> None:
+    from app.gateway.services import normalize_input
+
+    save = normalize_input({"messages": [{"role": "user", "content": "save", "additional_kwargs": {"hide_from_ui": True}}]})["messages"][0]
+    language = _hidden("zh-CN", **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dynamic_context_language"))
+    messages = [language, HumanMessage(content="configure the agent"), AIMessage(content="setup " * 1000), save]
+
+    seen, _ = _run(ContextBudgetMiddleware(1_000, output_reserve_tokens=200), messages)
+
+    assert seen == [[language, save]]
