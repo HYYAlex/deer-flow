@@ -157,6 +157,35 @@ def test_subagent_model_physical_sees_the_final_request():
     assert offenders == [], f"these subagent middlewares sit inner of the MODEL_PHYSICAL anchor and wrap model calls, breaking its documented guarantee: {offenders}"
 
 
+def test_subagent_model_physical_sees_the_final_request_with_fallbacks():
+    """Fallback-enabled subagents mount ContextBudgetMiddleware outer of MODEL_PHYSICAL."""
+    from deerflow.extensions import get_runtime_diagnostics, reset_runtime_diagnostics
+    from deerflow.models.fallbacks import ModelFallback
+
+    reset_runtime_diagnostics()
+    try:
+        stack = build_subagent_runtime_middlewares(
+            app_config=AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider")),
+            model_name="gpt-4o",
+            model_fallbacks=(ModelFallback("backup", object(), context_window=8_192),),
+            extensions=_extensions(
+                MiddlewarePlacement(
+                    _Probe("physical"),
+                    Placement.MODEL_PHYSICAL,
+                    scope=AgentScope.SUBAGENT,
+                )
+            ),
+        )
+        diagnostics = get_runtime_diagnostics()
+    finally:
+        reset_runtime_diagnostics()
+
+    index = _index_of_probe(stack, "physical")
+    offenders = [type(_unwrap(m)).__name__ for m in stack[index + 1 :] if middleware_implements(_unwrap(m), "wrap_model_call")]
+    assert offenders == []
+    assert not any("MODEL_PHYSICAL fell back" in diagnostic.message for diagnostic in diagnostics)
+
+
 def test_subagent_model_physical_uses_the_innermost_core_coalescer():
     """A configured duplicate must not capture the type-based primary anchor."""
     app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))

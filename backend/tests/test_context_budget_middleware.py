@@ -685,3 +685,100 @@ def test_overflow_trim_drops_raw_tool_call_and_tool_result_together() -> None:
     trimmed = trim_messages_to_budget([sys_msg, raw_ai, raw_result, latest], target_tokens=3, token_counter=len)
 
     assert trimmed == [sys_msg, latest]
+
+
+def test_fallback_model_uses_its_own_window_and_output_reserve() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = SimpleNamespace(name="primary")
+    fallback_model = SimpleNamespace(name="backup")
+    middleware = ContextBudgetMiddleware(
+        200_000,
+        output_reserve_tokens=32_768,
+        fallback_models=(ModelFallback("backup", fallback_model, context_window=1_200, output_cap=None),),
+    )
+    messages = _history(turns=6)
+
+    primary_seen: list[list] = []
+
+    async def capture_primary(req) -> AIMessage:
+        primary_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    fallback_seen: list[list] = []
+
+    async def capture_fallback(req) -> AIMessage:
+        fallback_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages, system_message=None, model=primary_model, tools=[]), capture_primary))
+    asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages, system_message=None, model=fallback_model, tools=[]), capture_fallback))
+
+    assert len(primary_seen[0]) == len(messages)
+    # Fallback uses its own 1,200 window (minus 1,024 minimum reserve = 176),
+    # never inheriting the primary's 200,000 window or 32,768 output reserve.
+    assert len(fallback_seen[0]) < len(messages)
+    assert count_tokens_approximately(fallback_seen[0]) <= 176
+    assert fallback_seen[0][-1].content == "latest question"
+
+
+def test_fallback_model_uses_profile_or_undeclared_without_inheriting_primary_window() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = SimpleNamespace(name="primary")
+    profile_fallback = SimpleNamespace(name="profile-backup", profile={"max_input_tokens": 1_200})
+    unbounded_fallback = SimpleNamespace(name="unbounded-backup", profile=None)
+    middleware = ContextBudgetMiddleware(
+        900,
+        output_reserve_tokens=100,
+        fallback_models=(
+            ModelFallback("profile-backup", profile_fallback, context_window=None, output_cap=200),
+            ModelFallback("unbounded-backup", unbounded_fallback, context_window=None, output_cap=None),
+        ),
+    )
+    messages = _history(turns=6)
+    seen: dict[str, list] = {}
+
+    for label, model in (("profile", profile_fallback), ("unbounded", unbounded_fallback)):
+
+        async def handler(req, key: str = label) -> AIMessage:
+            seen[key] = list(req.messages)
+            return AIMessage(content="ok")
+
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages, system_message=None, model=model, tools=[]), handler))
+
+    assert len(seen["profile"]) < len(messages)
+    assert count_tokens_approximately(seen["profile"]) <= 1_000
+    assert len(seen["unbounded"]) == len(messages)
+    assert primary_model is not unbounded_fallback
+
+
+def test_fallback_only_leaves_primary_untrimmed_and_serialises_release_policy() -> None:
+    from deerflow_extension_api import canonical_hash
+
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = SimpleNamespace(name="subagent-primary", profile={"max_input_tokens": 500})
+    fallback_model = SimpleNamespace(name="subagent-backup")
+    middleware = ContextBudgetMiddleware(
+        fallback_models=(ModelFallback("subagent-backup", fallback_model, context_window=1_200, output_cap=200),),
+        fallback_only=True,
+    )
+    messages = _history(turns=6)
+    seen: dict[str, list] = {}
+
+    for label, model in (("primary", primary_model), ("fallback", fallback_model)):
+
+        def handler(req, key: str = label) -> AIMessage:
+            seen[key] = list(req.messages)
+            return AIMessage(content="ok")
+
+        middleware.wrap_model_call(SimpleNamespace(messages=messages, system_message=None, model=model, tools=[]), handler)
+
+    assert len(seen["primary"]) == len(messages)
+    assert len(seen["fallback"]) < len(messages)
+    assert count_tokens_approximately(seen["fallback"]) <= 1_000
+    params = middleware.release_policy_parameters()
+    assert params["fallback_only"] is True
+    assert params["fallback_budgets"] == [{"name": "subagent-backup", "max_input_tokens": 1_200, "output_reserve_tokens": 200}]
+    assert canonical_hash(params)

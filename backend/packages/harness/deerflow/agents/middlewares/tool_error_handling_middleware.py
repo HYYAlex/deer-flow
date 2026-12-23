@@ -441,6 +441,7 @@ def _build_runtime_middlewares(
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
+    defer_fallback_budget: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
@@ -506,6 +507,7 @@ def _build_runtime_middlewares(
             app_config=app_config,
             primary_model_name=primary_model_name,
             fallback_models=model_fallbacks,
+            defer_fallback_budget=defer_fallback_budget,
         )
     )
 
@@ -653,6 +655,7 @@ def build_lead_runtime_middlewares(
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
+    defer_fallback_budget: bool | None = None,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
@@ -672,6 +675,7 @@ def build_lead_runtime_middlewares(
         skill_storage=skill_storage,
         model_fallbacks=model_fallbacks,
         primary_model_name=primary_model_name,
+        defer_fallback_budget=bool(model_fallbacks) if defer_fallback_budget is None else defer_fallback_budget,
     )
 
 
@@ -730,6 +734,7 @@ def build_subagent_runtime_middlewares(
         skill_storage=skill_storage,
         model_fallbacks=model_fallbacks,
         primary_model_name=model_name,
+        defer_fallback_budget=bool(model_fallbacks),
     )
 
     # Enabled/configured skills are discoverable metadata, not authority over
@@ -962,6 +967,11 @@ def build_subagent_runtime_middlewares(
     from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
 
     middlewares.append(SystemMessageCoalescingMiddleware())
+
+    if model_fallbacks:
+        from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+        middlewares.append(ContextBudgetMiddleware(fallback_models=model_fallbacks, fallback_only=True))
 
     from deerflow_extension_api import AgentScope
 

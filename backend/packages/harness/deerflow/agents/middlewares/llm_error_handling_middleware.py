@@ -435,7 +435,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     # burst-rate (limit_burst_rate) spikes. See _get_process_limiter.
     max_concurrent_llm_calls: int = 0
 
-    def __init__(self, *, app_config: AppConfig, primary_model_name: str | None = None, fallback_models: Sequence[Any] = (), **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        app_config: AppConfig,
+        primary_model_name: str | None = None,
+        fallback_models: Sequence[Any] = (),
+        defer_fallback_budget: bool = False,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
 
         # Assembly-resolved fallback chain (see ``deerflow.models.fallbacks``).
@@ -443,6 +451,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # the error path never constructs providers while a request is failing.
         self.primary_model_name = primary_model_name
         self.fallback_models = tuple(fallback_models)
+        self._defer_fallback_budget = bool(defer_fallback_budget)
         # Fallback progress is run-scoped (see ``_fallback_state``); this
         # instance-level state only backs direct calls that carry no runtime
         # context, where there is exactly one caller.
@@ -1023,23 +1032,26 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         """Rebind the request to the run's active fallback, when it has one."""
         if state.active is None:
             return request
-        return request.override(model=state.active.model)
+        return self._prepare_fallback_request(request, state.active)
 
     def _prepare_fallback_request(self, request: ModelRequest, fallback: Any) -> ModelRequest:
         """Rebind to ``fallback`` and apply the fallback's own context budget."""
         rebound = request.override(model=fallback.model)
+        if self._defer_fallback_budget:
+            return rebound
         window = getattr(fallback, "context_window", None)
-        if isinstance(window, int) and window > 0:
-            # The request guard is anchored to the primary's window (it is
-            # constructed with that fixed budget), so it cannot enforce a
-            # smaller fallback window. Apply the fallback's own budget here, or
-            # the first call to it can be rejected for length.
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            # Standalone callers without an inner ContextBudgetMiddleware enforce
+            # the fallback's window here on both the switch call and sticky
+            # subsequent turns. Assembled agent stacks set defer_fallback_budget
+            # so trimming runs inner of deferred-tool filtering and system-message
+            # coalescing instead.
             from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 
             output_cap = getattr(fallback, "output_cap", None)
             budget = ContextBudgetMiddleware(
                 window,
-                output_reserve_tokens=output_cap if isinstance(output_cap, int) and output_cap > 0 else None,
+                output_reserve_tokens=output_cap if isinstance(output_cap, int) and not isinstance(output_cap, bool) and output_cap > 0 else None,
             )
             rebound = budget.bound_request(rebound)
         return rebound
@@ -1129,13 +1141,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list):
             return None
-        # The provider counts the static system prompt too, so it comes out of the
-        # budget before the history is trimmed; otherwise a large prompt leaves the
-        # retry over the same limit it was supposed to clear.
+        # The provider counts the static system prompt and bound tool schemas too,
+        # so they come out of the budget before history is trimmed; otherwise a
+        # large prompt or tool catalog leaves the retry over the same limit.
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
-        current = count_tokens_approximately(list(messages)) + system_tokens
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
+        tools = list(getattr(request, "tools", None) or [])
+        tool_tokens = count_tokens_approximately([], tools=tools) if tools else 0
+        current = count_tokens_approximately(list(messages)) + system_tokens + tool_tokens
+        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens - tool_tokens
         if target <= 0:
             return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)
@@ -1143,23 +1157,61 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return None
         return replace_request_messages(request, trimmed)
 
+    def _prepare_overflow_retry(self, request: Any, exc: BaseException, budget_attempt: Any) -> Any | None:
+        """Prepare one overflow-recovery retry, coordinating with an inner budget guard when present."""
+        delivered = getattr(budget_attempt, "delivered_request", None) if budget_attempt is not None else None
+        if delivered is None:
+            return self._trim_overflow_request(request, exc)
+
+        from langchain_core.messages.utils import count_tokens_approximately
+
+        delivered_messages = getattr(delivered, "messages", None)
+        if not isinstance(delivered_messages, list):
+            return None
+        counter = budget_attempt.token_counter or count_tokens_approximately
+        system_tokens = budget_attempt.system_tokens
+        tool_tokens = budget_attempt.tool_tokens
+        current = budget_attempt.delivered_tokens
+        if current is None:
+            current = counter(list(delivered_messages)) + system_tokens + tool_tokens
+        output_cap = self._declared_output_cap(delivered) or budget_attempt.explicit_output_cap
+        total_target = overflow_target_tokens(
+            exc,
+            _extract_error_detail(exc),
+            current,
+            output_reserve_tokens=output_cap,
+        )
+        message_target = total_target - system_tokens - tool_tokens
+        if message_target <= 0:
+            return None
+        if trim_messages_to_budget(delivered_messages, target_tokens=message_target, token_counter=counter) is None:
+            return None
+        budget_attempt.retry_target_tokens = total_target
+        budget_attempt.retry_model = getattr(delivered, "model", None)
+        return request
+
     @override
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
+        from deerflow.agents.middlewares.context_budget_middleware import (
+            enter_context_budget_attempt,
+            reset_context_budget_attempt,
+        )
+
+        untrimmed_request = request
         state = self._fallback_state(request)
-        request = self._bind_active_fallback(request, state)
+        request = self._bind_active_fallback(untrimmed_request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # Each model has its own breaker, so an open circuit means *this* model
         # is unavailable: advance the chain instead of fast-failing the run.
         if self._check_circuit(circuit_key, probe_token=admission):
             failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
             while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
+                switched = self._activate_next_fallback(untrimmed_request, state, reason="circuit_open")
                 if switched is None:
                     return self._build_error_fallback_message(
                         self._build_circuit_breaker_message(),
@@ -1183,138 +1235,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         attempt = 1
         prev_delay_ms: int | None = None
         overflow_trimmed = False
-        while True:
-            try:
-                response = self._bounded_model_call_sync(request, handler)
-                _raise_for_empty_response(response)
-                self._record_success(circuit_key, admission=admission)
-                return response
-            except GraphBubbleUp:
-                # Preserve LangGraph control-flow signals (interrupt/pause/resume).
-                self._release_half_open_probe(circuit_key, admission=admission)
-                raise
-            except Exception as exc:
-                _share_rate_limit_cooldown(request, exc)
-                retriable, reason = self._classify_error(exc)
-                max_attempts = self._max_attempts_for(exc, reason)
-                # The trim sends a smaller, different payload, so it is not a blind
-                # resend: keep it available even when retry_max_attempts is 1 ("no
-                # retry"). overflow_trimmed bounds it to a single attempt.
-                if reason == "context_overflow" and not overflow_trimmed:
-                    trimmed_request = self._trim_overflow_request(request, exc)
-                    if trimmed_request is not None:
-                        overflow_trimmed = True
-                        request = trimmed_request
-                        attempt += 1
-                        logger.warning(
-                            "Context window exceeded; trimmed the outbound request and retrying once: %s",
-                            _extract_error_detail(exc),
-                        )
-                        continue
-                should_retry = retriable and attempt < max_attempts
-                if should_retry and reason == "empty_response":
-                    should_retry = _consume_empty_response_retry(request)
-                if should_retry:
-                    wait_ms = self._build_retry_delay_ms(prev_delay_ms, exc, reason)
-                    prev_delay_ms = wait_ms
-                    logger.warning(
-                        "Transient LLM error on attempt %d/%d; retrying in %dms: %s",
-                        attempt,
-                        max_attempts,
-                        wait_ms,
-                        _extract_error_detail(exc),
-                    )
-                    try:
-                        self._emit_retry_event(attempt, wait_ms, reason, max_attempts=max_attempts)
-                    except GraphBubbleUp:
-                        self._release_half_open_probe(circuit_key, admission=admission)
-                        raise
-                    time.sleep(wait_ms / 1000)
-                    attempt += 1
-                    continue
-                logger.warning(
-                    "LLM call failed after %d attempt(s): %s",
-                    attempt,
-                    _extract_error_detail(exc),
-                    exc_info=exc,
-                )
-                if retriable and reason not in _NON_CIRCUIT_FAILURE_REASONS:
-                    self._record_failure(circuit_key, admission=admission)
-                else:
-                    # These outcomes do not show that the provider is broadly unavailable.
-                    self._release_half_open_probe(circuit_key, admission=admission)
-                if self._can_fallback(reason):
-                    failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                    base_request = request
-                    activated = False
-                    while True:
-                        switched = self._activate_next_fallback(base_request, state, reason=reason)
-                        if switched is None:
-                            break
-                        request, fallback_name = switched
-                        circuit_key = self._circuit_key(state)
-                        admission = _CircuitAdmission()
-                        if self._check_circuit(circuit_key, probe_token=admission):
-                            # This fallback's own breaker is open too; keep advancing.
-                            continue
-                        try:
-                            self._emit_fallback_event(request, fallback_name, reason, from_model=failed_model)
-                        except GraphBubbleUp:
-                            self._release_half_open_probe(circuit_key, admission=admission)
-                            raise
-                        activated = True
-                        break
-                    if activated:
-                        attempt = 1
-                        prev_delay_ms = None
-                        overflow_trimmed = False
-                        continue
-                return self._build_user_fallback_message(exc, reason)
-
-    @override
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelCallResult:
-        state = self._fallback_state(request)
-        request = self._bind_active_fallback(request, state)
-        circuit_key = self._circuit_key(state)
-        admission = _CircuitAdmission()
-        # See the sync path: each model has its own breaker, so an open circuit
-        # advances the chain rather than fast-failing the run.
-        if self._check_circuit(circuit_key, probe_token=admission):
-            failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
-            while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
-                if switched is None:
-                    return self._build_error_fallback_message(
-                        self._build_circuit_breaker_message(),
-                        error_type="CircuitBreakerOpen",
-                        reason="circuit_open",
-                        detail="LLM circuit breaker is open",
-                    )
-                request, fallback_name = switched
-                circuit_key = self._circuit_key(state)
-                admission = _CircuitAdmission()
-                if self._check_circuit(circuit_key, probe_token=admission):
-                    # This fallback's own breaker is open too; keep advancing.
-                    continue
-                try:
-                    await self._aemit_fallback_event(request, fallback_name, "circuit_open", from_model=failed_model)
-                except GraphBubbleUp:
-                    self._release_half_open_probe(circuit_key, admission=admission)
-                    raise
-                break
-
-        attempt = 1
-        prev_delay_ms: int | None = None
-        overflow_trimmed = False
+        budget_attempt, budget_attempt_token = enter_context_budget_attempt()
         try:
             while True:
                 try:
-                    response = await self._bounded_model_call(request, handler)
+                    budget_attempt.clear_delivered()
+                    response = self._bounded_model_call_sync(request, handler)
                     _raise_for_empty_response(response)
                     self._record_success(circuit_key, admission=admission)
                     return response
@@ -1326,9 +1252,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     _share_rate_limit_cooldown(request, exc)
                     retriable, reason = self._classify_error(exc)
                     max_attempts = self._max_attempts_for(exc, reason)
-                    # Same rationale as the sync path: one trim, then a bounded retry.
+                    # The trim sends a smaller, different payload, so it is not a blind
+                    # resend: keep it available even when retry_max_attempts is 1 ("no
+                    # retry"). overflow_trimmed bounds it to a single attempt.
                     if reason == "context_overflow" and not overflow_trimmed:
-                        trimmed_request = self._trim_overflow_request(request, exc)
+                        trimmed_request = self._prepare_overflow_retry(request, exc, budget_attempt)
                         if trimmed_request is not None:
                             overflow_trimmed = True
                             request = trimmed_request
@@ -1352,11 +1280,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                             _extract_error_detail(exc),
                         )
                         try:
-                            await self._aemit_retry_event(attempt, wait_ms, reason, max_attempts=max_attempts)
+                            self._emit_retry_event(attempt, wait_ms, reason, max_attempts=max_attempts)
                         except GraphBubbleUp:
                             self._release_half_open_probe(circuit_key, admission=admission)
                             raise
-                        await asyncio.sleep(wait_ms / 1000)
+                        time.sleep(wait_ms / 1000)
                         attempt += 1
                         continue
                     logger.warning(
@@ -1372,10 +1300,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         self._release_half_open_probe(circuit_key, admission=admission)
                     if self._can_fallback(reason):
                         failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                        base_request = request
                         activated = False
                         while True:
-                            switched = self._activate_next_fallback(base_request, state, reason=reason)
+                            switched = self._activate_next_fallback(untrimmed_request, state, reason=reason)
                             if switched is None:
                                 break
                             request, fallback_name = switched
@@ -1385,23 +1312,163 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                                 # This fallback's own breaker is open too; keep advancing.
                                 continue
                             try:
-                                await self._aemit_fallback_event(request, fallback_name, reason, from_model=failed_model)
+                                self._emit_fallback_event(request, fallback_name, reason, from_model=failed_model)
                             except GraphBubbleUp:
                                 self._release_half_open_probe(circuit_key, admission=admission)
                                 raise
                             activated = True
                             break
                         if activated:
+                            budget_attempt.reset_for_model_switch()
                             attempt = 1
                             prev_delay_ms = None
                             overflow_trimmed = False
                             continue
                     return self._build_user_fallback_message(exc, reason)
-        except asyncio.CancelledError:
-            # Cancellation can arrive during admission, the provider call, retry
-            # event delivery, or backoff. It is not a provider failure.
-            self._release_half_open_probe(circuit_key, admission=admission)
-            raise
+        finally:
+            reset_context_budget_attempt(budget_attempt_token)
+
+    @override
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelCallResult:
+        from deerflow.agents.middlewares.context_budget_middleware import (
+            enter_context_budget_attempt,
+            reset_context_budget_attempt,
+        )
+
+        untrimmed_request = request
+        state = self._fallback_state(request)
+        request = self._bind_active_fallback(untrimmed_request, state)
+        circuit_key = self._circuit_key(state)
+        admission = _CircuitAdmission()
+        # See the sync path: each model has its own breaker, so an open circuit
+        # advances the chain rather than fast-failing the run.
+        if self._check_circuit(circuit_key, probe_token=admission):
+            failed_model = getattr(state.active, "name", None) or self.primary_model_name
+            while True:
+                switched = self._activate_next_fallback(untrimmed_request, state, reason="circuit_open")
+                if switched is None:
+                    return self._build_error_fallback_message(
+                        self._build_circuit_breaker_message(),
+                        error_type="CircuitBreakerOpen",
+                        reason="circuit_open",
+                        detail="LLM circuit breaker is open",
+                    )
+                request, fallback_name = switched
+                circuit_key = self._circuit_key(state)
+                admission = _CircuitAdmission()
+                if self._check_circuit(circuit_key, probe_token=admission):
+                    # This fallback's own breaker is open too; keep advancing.
+                    continue
+                try:
+                    await self._aemit_fallback_event(request, fallback_name, "circuit_open", from_model=failed_model)
+                except GraphBubbleUp:
+                    self._release_half_open_probe(circuit_key, admission=admission)
+                    raise
+                break
+
+        attempt = 1
+        prev_delay_ms: int | None = None
+        overflow_trimmed = False
+        budget_attempt, budget_attempt_token = enter_context_budget_attempt()
+        try:
+            try:
+                while True:
+                    try:
+                        budget_attempt.clear_delivered()
+                        response = await self._bounded_model_call(request, handler)
+                        _raise_for_empty_response(response)
+                        self._record_success(circuit_key, admission=admission)
+                        return response
+                    except GraphBubbleUp:
+                        # Preserve LangGraph control-flow signals (interrupt/pause/resume).
+                        self._release_half_open_probe(circuit_key, admission=admission)
+                        raise
+                    except Exception as exc:
+                        _share_rate_limit_cooldown(request, exc)
+                        retriable, reason = self._classify_error(exc)
+                        max_attempts = self._max_attempts_for(exc, reason)
+                        # Same rationale as the sync path: one trim, then a bounded retry.
+                        if reason == "context_overflow" and not overflow_trimmed:
+                            trimmed_request = self._prepare_overflow_retry(request, exc, budget_attempt)
+                            if trimmed_request is not None:
+                                overflow_trimmed = True
+                                request = trimmed_request
+                                attempt += 1
+                                logger.warning(
+                                    "Context window exceeded; trimmed the outbound request and retrying once: %s",
+                                    _extract_error_detail(exc),
+                                )
+                                continue
+                        should_retry = retriable and attempt < max_attempts
+                        if should_retry and reason == "empty_response":
+                            should_retry = _consume_empty_response_retry(request)
+                        if should_retry:
+                            wait_ms = self._build_retry_delay_ms(prev_delay_ms, exc, reason)
+                            prev_delay_ms = wait_ms
+                            logger.warning(
+                                "Transient LLM error on attempt %d/%d; retrying in %dms: %s",
+                                attempt,
+                                max_attempts,
+                                wait_ms,
+                                _extract_error_detail(exc),
+                            )
+                            try:
+                                await self._aemit_retry_event(attempt, wait_ms, reason, max_attempts=max_attempts)
+                            except GraphBubbleUp:
+                                self._release_half_open_probe(circuit_key, admission=admission)
+                                raise
+                            await asyncio.sleep(wait_ms / 1000)
+                            attempt += 1
+                            continue
+                        logger.warning(
+                            "LLM call failed after %d attempt(s): %s",
+                            attempt,
+                            _extract_error_detail(exc),
+                            exc_info=exc,
+                        )
+                        if retriable and reason not in _NON_CIRCUIT_FAILURE_REASONS:
+                            self._record_failure(circuit_key, admission=admission)
+                        else:
+                            # These outcomes do not show that the provider is broadly unavailable.
+                            self._release_half_open_probe(circuit_key, admission=admission)
+                        if self._can_fallback(reason):
+                            failed_model = getattr(state.active, "name", None) or self.primary_model_name
+                            activated = False
+                            while True:
+                                switched = self._activate_next_fallback(untrimmed_request, state, reason=reason)
+                                if switched is None:
+                                    break
+                                request, fallback_name = switched
+                                circuit_key = self._circuit_key(state)
+                                admission = _CircuitAdmission()
+                                if self._check_circuit(circuit_key, probe_token=admission):
+                                    # This fallback's own breaker is open too; keep advancing.
+                                    continue
+                                try:
+                                    await self._aemit_fallback_event(request, fallback_name, reason, from_model=failed_model)
+                                except GraphBubbleUp:
+                                    self._release_half_open_probe(circuit_key, admission=admission)
+                                    raise
+                                activated = True
+                                break
+                            if activated:
+                                budget_attempt.reset_for_model_switch()
+                                attempt = 1
+                                prev_delay_ms = None
+                                overflow_trimmed = False
+                                continue
+                        return self._build_user_fallback_message(exc, reason)
+            except asyncio.CancelledError:
+                # Cancellation can arrive during admission, the provider call, retry
+                # event delivery, or backoff. It is not a provider failure.
+                self._release_half_open_probe(circuit_key, admission=admission)
+                raise
+        finally:
+            reset_context_budget_attempt(budget_attempt_token)
 
 
 def _extract_error_code(exc: BaseException) -> Any:
